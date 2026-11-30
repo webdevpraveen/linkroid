@@ -11,7 +11,7 @@ use std::sync::{
 use windows::{
     Win32::{
         Foundation::{
-            CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK,
+            CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
         },
         System::Com::{CoTaskMemAlloc, IClassFactory, IClassFactory_Impl},
         UI::Shell::{
@@ -66,6 +66,12 @@ struct ProviderInner {
 pub struct LinkroidCredentialProvider {
     inner: Arc<Mutex<ProviderInner>>,
     _guard: ObjectGuard,
+}
+
+impl std::fmt::Debug for LinkroidCredentialProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkroidCredentialProvider").finish_non_exhaustive()
+    }
 }
 
 impl LinkroidCredentialProvider {
@@ -203,6 +209,12 @@ impl ICredentialProvider_Impl for LinkroidCredentialProvider_Impl {
 #[implement(IClassFactory)]
 pub struct CredentialProviderClassFactory {
     _guard: ObjectGuard,
+}
+
+impl std::fmt::Debug for CredentialProviderClassFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialProviderClassFactory").finish_non_exhaustive()
+    }
 }
 
 impl CredentialProviderClassFactory {

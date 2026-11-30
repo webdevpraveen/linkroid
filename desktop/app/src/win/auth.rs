@@ -6,11 +6,18 @@
 use std::{
     fs::OpenOptions,
     io::{Read, Write},
+    path::PathBuf,
 };
 
 use linkroid_core::auth::ipc::{
     AUTH_PIPE_NAME, IpcRequest, IpcResponse, decode_ipc_message, encode_ipc_message,
 };
+
+fn local_data_dir() -> PathBuf {
+    crate::core_host::try_data_dir()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Linkroid"))
+}
 
 pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
     let mut file = OpenOptions::new()
@@ -45,15 +52,33 @@ pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
 }
 
 pub fn query_status() -> Result<(bool, bool, Option<String>, bool), String> {
-    match send_ipc_request(&IpcRequest::QueryStatus)? {
-        IpcResponse::Status {
+    match send_ipc_request(&IpcRequest::QueryStatus) {
+        Ok(IpcResponse::Status {
             enrolled,
             phone_connected,
             phone_name,
             locked_out,
-        } => Ok((enrolled, phone_connected, phone_name, locked_out)),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Unexpected response".into()),
+        }) => Ok((enrolled, phone_connected, phone_name, locked_out)),
+        Ok(IpcResponse::Error { message, .. }) => Err(message),
+        Ok(_) => Err("Unexpected response".into()),
+        Err(err) => {
+            let store = linkroid_core::auth::credential::CredentialStore::new(local_data_dir());
+            let enrolled = store.exists();
+            let (connected, name) = if let Some(node) = crate::core_host::node() {
+                let paired = node.paired_devices().unwrap_or_default();
+                let phone = paired.iter().find(|d| matches!(d.info.kind, linkroid_core::DeviceKind::Phone));
+                let connected = phone.is_some_and(|d| !matches!(d.link, linkroid_core::LinkState::Offline { .. }));
+                let name = phone.map(|d| d.info.name.clone());
+                (connected, name)
+            } else {
+                (false, None)
+            };
+            if enrolled {
+                Ok((enrolled, connected, name, false))
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -62,22 +87,32 @@ pub fn enroll_credential(password: &str) -> Result<(), String> {
     let domain = std::env::var("USERDOMAIN").ok();
     let encrypted_secret = password.as_bytes().to_vec();
 
-    match send_ipc_request(&IpcRequest::EnrollCredential {
-        username,
-        domain,
+    // First attempt to enroll via active named pipe IPC server
+    let ipc_res = send_ipc_request(&IpcRequest::EnrollCredential {
+        username: username.clone(),
+        domain: domain.clone(),
         encrypted_secret,
-    })? {
-        IpcResponse::CredentialEnrolled { success } if success => Ok(()),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Enrollment failed".into()),
+    });
+
+    match ipc_res {
+        Ok(IpcResponse::CredentialEnrolled { success }) if success => Ok(()),
+        Ok(IpcResponse::Error { message, .. }) => Err(message),
+        _ => {
+            // Direct DPAPI fallback in desktop credential store
+            let store = linkroid_core::auth::credential::CredentialStore::new(local_data_dir());
+            store.store(&username, domain.as_deref(), password.as_bytes())
+        }
     }
 }
 
 pub fn revoke_credential() -> Result<bool, String> {
-    match send_ipc_request(&IpcRequest::RevokeCredential)? {
-        IpcResponse::CredentialRevoked { success } => Ok(success),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Revocation failed".into()),
+    let ipc_res = send_ipc_request(&IpcRequest::RevokeCredential);
+    match ipc_res {
+        Ok(IpcResponse::CredentialRevoked { success }) => Ok(success),
+        _ => {
+            let store = linkroid_core::auth::credential::CredentialStore::new(local_data_dir());
+            store.revoke()
+        }
     }
 }
 

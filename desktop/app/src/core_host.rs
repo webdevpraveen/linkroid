@@ -256,7 +256,24 @@ async fn run(data_dir: PathBuf, platform: Arc<dyn Platform>) {
         max_days: saved_settings.timeline_retention_days,
         max_entries: linkroid_core::DEFAULT_TIMELINE_MAX_ENTRIES,
     });
-    let _ = host.node.set(node);
+    let _ = host.node.set(node.clone());
+    for d in &devices {
+        if matches!(d.info.kind, linkroid_core::DeviceKind::Phone) {
+            node.auth().register_paired_phone(d.id, d.info.name.clone());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let server = linkroid_core::auth::service::AuthPipeServer::new(node.auth(), data_dir.clone());
+        std::thread::Builder::new()
+            .name("linkroid-auth-pipe".into())
+            .spawn(move || {
+                if let Err(e) = server.run() {
+                    tracing::warn!(error = %e, "auth named pipe server exited");
+                }
+            })
+            .ok();
+    }
     host.hub.update(|s| {
         let mut changes = s.set_devices(devices);
         for m in matrices {
@@ -337,6 +354,18 @@ async fn run(data_dir: PathBuf, platform: Arc<dyn Platform>) {
                         dropped_count,
                         peer_name
                     ));
+                }
+                if let linkroid_core::NodeEvent::DeviceAdded(d) = &event {
+                    if matches!(d.info.kind, linkroid_core::DeviceKind::Phone) {
+                        if let Some(node) = self::node() {
+                            node.auth().register_paired_phone(d.id, d.info.name.clone());
+                        }
+                    }
+                }
+                if let linkroid_core::NodeEvent::DeviceRemoved(id) = &event {
+                    if let Some(node) = self::node() {
+                        node.auth().unenroll_phone(id);
+                    }
                 }
                 crate::notifications::apply(&event);
                 crate::media::on_event(&event);

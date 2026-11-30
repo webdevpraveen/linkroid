@@ -94,6 +94,12 @@ pub struct LinkroidCredential {
     _guard: ObjectGuard,
 }
 
+impl std::fmt::Debug for LinkroidCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkroidCredential").finish_non_exhaustive()
+    }
+}
+
 impl LinkroidCredential {
     pub fn new(advise_context: usize, provider_events: Option<ICredentialProviderEvents>) -> Self {
         Self {

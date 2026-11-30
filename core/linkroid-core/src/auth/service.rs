@@ -55,7 +55,7 @@ impl AuthPipeServer {
     pub fn handle_request(&self, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::QueryStatus => {
-                let enrolled = self.auth.has_enrolled_devices();
+                let enrolled = self.credential_store.exists();
                 let phone_connected = self.auth.is_any_phone_connected();
                 let phone_name = self.auth.first_enrolled_phone_name();
                 let locked_out = self.auth.is_any_enrolled_phone_locked_out();
@@ -182,7 +182,7 @@ impl AuthPipeServer {
                     PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
                 },
                 Storage::FileSystem::{
-                    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+                    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
                 },
             },
             core::{HSTRING, PCWSTR, w},
@@ -217,7 +217,7 @@ impl AuthPipeServer {
             let pipe = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(pipe_name.as_ptr()),
-                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_ACCESS_DUPLEX,
                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     65536,
@@ -228,54 +228,66 @@ impl AuthPipeServer {
             };
 
             if pipe.is_invalid() {
-                warn!("failed to create named pipe; retrying in 1s");
+                let err = unsafe { windows::Win32::Foundation::GetLastError() };
+                if err == windows::Win32::Foundation::ERROR_ACCESS_DENIED
+                    || err == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+                {
+                    tracing::info!("named pipe already owned by another instance/service");
+                    break;
+                }
+                warn!(?err, "failed to create named pipe; retrying in 1s");
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             }
 
-            let pipe_handle = pipe;
-            let connected = unsafe { ConnectNamedPipe(pipe_handle, None) };
-            if connected.is_ok()
-                || unsafe { windows::Win32::Foundation::GetLastError() }
-                    == windows::Win32::Foundation::ERROR_PIPE_CONNECTED
-            {
-                let mut read_buf = vec![0u8; 65536];
-                let mut bytes_read = 0u32;
-                let read_ok = unsafe {
-                    ReadFile(
-                        pipe_handle,
-                        Some(&mut read_buf),
-                        Some(&mut bytes_read),
-                        None,
-                    )
-                };
-
-                if read_ok.is_ok() && bytes_read >= 4 {
-                    read_buf.truncate(bytes_read as usize);
-                    let resp = match decode_ipc_message::<IpcRequest>(&read_buf) {
-                        Ok(req) => self.handle_request(req),
-                        Err(e) => IpcResponse::Error {
-                            code: 400,
-                            message: e,
-                        },
+            while self.running.load(Ordering::SeqCst) {
+                let connected = unsafe { ConnectNamedPipe(pipe, None) };
+                if connected.is_ok()
+                    || unsafe { windows::Win32::Foundation::GetLastError() }
+                        == windows::Win32::Foundation::ERROR_PIPE_CONNECTED
+                {
+                    let mut read_buf = vec![0u8; 65536];
+                    let mut bytes_read = 0u32;
+                    let read_ok = unsafe {
+                        ReadFile(
+                            pipe,
+                            Some(&mut read_buf),
+                            Some(&mut bytes_read),
+                            None,
+                        )
                     };
 
-                    if let Ok(encoded_resp) = encode_ipc_message(&resp) {
-                        let mut bytes_written = 0u32;
-                        let _ = unsafe {
-                            WriteFile(
-                                pipe_handle,
-                                Some(&encoded_resp),
-                                Some(&mut bytes_written),
-                                None,
-                            )
+                    if read_ok.is_ok() && bytes_read >= 4 {
+                        read_buf.truncate(bytes_read as usize);
+                        let resp = match decode_ipc_message::<IpcRequest>(&read_buf) {
+                            Ok(req) => self.handle_request(req),
+                            Err(e) => IpcResponse::Error {
+                                code: 400,
+                                message: e,
+                            },
                         };
+
+                        if let Ok(encoded_resp) = encode_ipc_message(&resp) {
+                            let mut bytes_written = 0u32;
+                            let _ = unsafe {
+                                WriteFile(
+                                    pipe,
+                                    Some(&encoded_resp),
+                                    Some(&mut bytes_written),
+                                    None,
+                                )
+                            };
+                            let _ = unsafe {
+                                windows::Win32::Storage::FileSystem::FlushFileBuffers(pipe)
+                            };
+                        }
                     }
                 }
+
+                let _ = unsafe { DisconnectNamedPipe(pipe) };
             }
 
-            let _ = unsafe { DisconnectNamedPipe(pipe_handle) };
-            let _ = unsafe { CloseHandle(pipe_handle) };
+            let _ = unsafe { CloseHandle(pipe) };
         }
 
         if !sd.0.is_null() {

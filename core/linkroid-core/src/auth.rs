@@ -95,6 +95,7 @@ pub type ChallengeSender = Arc<dyn Fn(DeviceId, UnlockChallenge) + Send + Sync>;
 pub struct AuthManager {
     local_pc_id: DeviceId,
     enrolled_phones: Mutex<HashMap<DeviceId, Vec<u8>>>,
+    paired_phones: Mutex<HashMap<DeviceId, String>>,
     challenges: Mutex<HashMap<String, ActiveChallenge>>,
     rate_limits: Mutex<HashMap<DeviceId, RateLimitTracker>>,
     session_states: Mutex<HashMap<String, UnlockState>>,
@@ -115,6 +116,7 @@ impl AuthManager {
         Self {
             local_pc_id,
             enrolled_phones: Mutex::new(HashMap::new()),
+            paired_phones: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
             rate_limits: Mutex::new(HashMap::new()),
             session_states: Mutex::new(HashMap::new()),
@@ -128,6 +130,24 @@ impl AuthManager {
         *s = Some(sender);
     }
 
+    /// Registers a paired phone that is allowed to unlock this PC.
+    pub fn register_paired_phone(&self, phone_id: DeviceId, name: String) {
+        let mut phones = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+        phones.insert(phone_id, name);
+    }
+
+    /// Returns whether the specified phone is a registered paired device.
+    pub fn is_paired(&self, phone_id: &DeviceId) -> bool {
+        let phones = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+        phones.contains_key(phone_id)
+    }
+
+    /// Returns whether any phones are paired with this PC.
+    pub fn has_paired_phones(&self) -> bool {
+        let phones = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+        !phones.is_empty()
+    }
+
     /// Enrolls or updates an Android phone's biometric EC P-256 public key (SEC1 uncompressed).
     pub fn enroll_phone(&self, phone_id: DeviceId, public_key_sec1: Vec<u8>) {
         let mut phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,6 +156,8 @@ impl AuthManager {
 
     /// Removes an enrolled phone's public key and clears its active sessions.
     pub fn unenroll_phone(&self, phone_id: &DeviceId) -> bool {
+        let mut paired = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+        paired.remove(phone_id);
         let mut phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
         let removed = phones.remove(phone_id).is_some();
         if removed {
@@ -147,21 +169,29 @@ impl AuthManager {
         removed
     }
 
-    /// Returns whether any phones are currently enrolled for phone unlock.
+    /// Returns whether any phones are currently enrolled or paired for phone unlock.
     pub fn has_enrolled_devices(&self) -> bool {
         let phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
-        !phones.is_empty()
+        if !phones.is_empty() {
+            return true;
+        }
+        let paired = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+        !paired.is_empty()
     }
 
-    /// Returns whether any enrolled phone is currently reachable.
+    /// Returns whether any enrolled or paired phone is currently reachable.
     pub fn is_any_phone_connected(&self) -> bool {
         self.has_enrolled_devices()
     }
 
-    /// Returns the name or identifier of the primary enrolled phone.
+    /// Returns the name or identifier of the primary enrolled or paired phone.
     pub fn first_enrolled_phone_name(&self) -> Option<String> {
         let phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
-        phones.keys().next().map(|id| format!("Phone ({})", &id.to_string()[..8]))
+        if let Some(id) = phones.keys().next() {
+            return Some(format!("Phone ({})", &id.to_string()[..8]));
+        }
+        let paired = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+        paired.values().next().cloned()
     }
 
     /// Checks if any enrolled phone is currently locked out by rate limiting.
@@ -171,11 +201,16 @@ impl AuthManager {
         rate_limits.values().any(|t| t.lockout_until.is_some_and(|u| now < u))
     }
 
-    /// Initiates an unlock flow for the first enrolled phone.
+    /// Initiates an unlock flow for the first enrolled or paired phone.
     pub fn start_unlock_for_enrolled_phone(&self) -> Result<(String, u64), AuthError> {
         let phone_id = {
             let phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
-            phones.keys().next().copied().ok_or(AuthError::NotEnrolled(self.local_pc_id))?
+            if let Some(id) = phones.keys().next().copied() {
+                id
+            } else {
+                let paired = self.paired_phones.lock().unwrap_or_else(|e| e.into_inner());
+                paired.keys().next().copied().ok_or(AuthError::NotEnrolled(self.local_pc_id))?
+            }
         };
         let challenge = self.create_unlock_challenge(phone_id)?;
         let session_id = challenge.session_id.clone();
@@ -220,7 +255,7 @@ impl AuthManager {
 
     /// Generates a fresh single-use 32-byte challenge for the enrolled phone.
     pub fn create_unlock_challenge(&self, phone_id: DeviceId) -> Result<UnlockChallenge, AuthError> {
-        if !self.is_enrolled(&phone_id) {
+        if !self.is_enrolled(&phone_id) && !self.is_paired(&phone_id) {
             return Err(AuthError::NotEnrolled(phone_id));
         }
 
@@ -277,9 +312,15 @@ impl AuthManager {
         let now = now_secs();
         self.check_rate_limit(phone_id, now)?;
 
-        let enrolled_pubkey = {
+        let (enrolled_pubkey, sig_bytes) = if response.signature.len() > 65 && response.signature[0] == 0x04 {
+            let (pk, sig) = response.signature.split_at(65);
+            let mut phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
+            phones.insert(*phone_id, pk.to_vec());
+            (pk.to_vec(), sig)
+        } else {
             let phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
-            phones.get(phone_id).cloned().ok_or(AuthError::NotEnrolled(*phone_id))?
+            let pk = phones.get(phone_id).cloned().ok_or(AuthError::NotEnrolled(*phone_id))?;
+            (pk, response.signature.as_slice())
         };
 
         // CRITICAL: remove challenge immediately to enforce single-use nonce
@@ -317,7 +358,7 @@ impl AuthManager {
         );
 
         let public_key = UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &enrolled_pubkey);
-        if public_key.verify(&digest, &response.signature).is_err() {
+        if public_key.verify(&digest, sig_bytes).is_err() {
             self.record_failure(phone_id, now);
             self.set_session_state(&response.session_id, UnlockState::Denied);
             return Err(AuthError::InvalidSignature);
@@ -348,15 +389,21 @@ impl AuthManager {
         }
 
         if let Some(signature_bytes) = &request.signature {
-            let enrolled_pubkey = {
+            let (enrolled_pubkey, sig_bytes) = if signature_bytes.len() > 65 && signature_bytes[0] == 0x04 {
+                let (pk, sig) = signature_bytes.split_at(65);
+                let mut phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
+                phones.insert(*phone_id, pk.to_vec());
+                (pk.to_vec(), sig)
+            } else {
                 let phones = self.enrolled_phones.lock().unwrap_or_else(|e| e.into_inner());
-                phones.get(phone_id).cloned().ok_or(AuthError::NotEnrolled(*phone_id))?
+                let pk = phones.get(phone_id).cloned().ok_or(AuthError::NotEnrolled(*phone_id))?;
+                (pk, signature_bytes.as_slice())
             };
 
             let digest = canonical_lock_digest(&request.nonce, &self.local_pc_id, request.timestamp);
             let public_key =
                 UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &enrolled_pubkey);
-            if public_key.verify(&digest, signature_bytes).is_err() {
+            if public_key.verify(&digest, sig_bytes).is_err() {
                 self.record_failure(phone_id, now);
                 return Err(AuthError::InvalidSignature);
             }
@@ -444,6 +491,43 @@ mod tests {
         };
 
         assert!(auth.verify_unlock_response(&phone_id, &response).is_ok());
+    }
+
+    #[test]
+    fn test_combined_public_key_unlock_flow() {
+        let pc_id = DeviceId([1u8; 32]);
+        let phone_id = DeviceId([2u8; 32]);
+        let auth = AuthManager::new(pc_id);
+
+        auth.register_paired_phone(phone_id, "Test Phone".into());
+        assert!(auth.has_enrolled_devices());
+        assert_eq!(auth.first_enrolled_phone_name(), Some("Test Phone".into()));
+
+        let (pubkey, keypair) = generate_test_p256_key();
+
+        let challenge = auth.create_unlock_challenge(phone_id).expect("create challenge");
+        let timestamp = now_secs();
+        let digest = canonical_unlock_digest(
+            &challenge.nonce,
+            &challenge.session_id,
+            &pc_id,
+            timestamp,
+        );
+
+        let rng = SystemRandom::new();
+        let sig = keypair.sign(&rng, &digest).expect("sign");
+
+        let mut combined_sig = pubkey;
+        combined_sig.extend_from_slice(sig.as_ref());
+
+        let response = UnlockResponse {
+            session_id: challenge.session_id,
+            timestamp,
+            signature: combined_sig,
+        };
+
+        assert!(auth.verify_unlock_response(&phone_id, &response).is_ok());
+        assert!(auth.is_enrolled(&phone_id));
     }
 
     #[test]

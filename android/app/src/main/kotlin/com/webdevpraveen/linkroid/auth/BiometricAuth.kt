@@ -319,8 +319,10 @@ class BiometricPromptActivity : ComponentActivity() {
                                 pcId,
                                 timestamp,
                             )
+                            val pubKey = BiometricAuthManager.getPublicKeySec1(keyPair)
+                            val combinedSig = pubKey + sigBytes
                             val core = (application as? LinkroidApplication)?.core
-                            core?.sendUnlockResponse(pcId, sessionId, timestamp.toULong(), sigBytes)
+                            core?.sendUnlockResponse(pcId, sessionId, timestamp.toULong(), combinedSig)
                         } catch (e: Exception) {
                             Log.e("BiometricPrompt", "Failed to sign unlock challenge or send response", e)
                         }
