@@ -196,7 +196,7 @@ jobs:
         # clean Ubuntu 24.04, the oldest system the build supports.
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 bash -euc '
-            apt-get update -qq
+            for attempt in 1 2 3; do apt-get update -qq && break || sleep 5; done
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
             linkroid-desktop --version
             # --version loads no platform plugin or QML module: check the
@@ -236,7 +236,7 @@ jobs:
           # a desktop has them, a bare container doesn't. Installing the .deb
           # and removing just it leaves exactly the libraries the app needs.
           docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 sh -euc '
-            apt-get update -qq
+            for attempt in 1 2 3; do apt-get update -qq && break || sleep 5; done
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
             apt-get remove -y -qq linkroid >/dev/null
             useradd -m user

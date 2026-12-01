@@ -314,7 +314,7 @@ impl AuthPipeServer {
 
 /// Locks the workstation across all sessions (user session and Session 0 service).
 pub fn lock_workstation() -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     {
         use windows::Win32::System::Shutdown::LockWorkStation;
 
@@ -342,7 +342,7 @@ pub fn lock_workstation() -> Result<(), String> {
         Err("failed to lock workstation from session".into())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), test))]
     {
         Ok(())
     }

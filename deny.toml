@@ -13,6 +13,9 @@ ignore = [
     # GHSA-hrj5-67jp-wqp9 / RUSTSEC-2026-0592: Url::origin on nested blob: URLs.
     # Linkroid only parses http/https/custom-scheme URLs, never nested blob: URLs.
     "RUSTSEC-2026-0592",
+    # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend arithmetic bug.
+    # Linkroid does not use curve25519-dalek AVX-512 backend.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

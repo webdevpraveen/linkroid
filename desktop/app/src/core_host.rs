@@ -355,17 +355,16 @@ async fn run(data_dir: PathBuf, platform: Arc<dyn Platform>) {
                         peer_name
                     ));
                 }
-                if let linkroid_core::NodeEvent::DeviceAdded(d) = &event {
-                    if matches!(d.info.kind, linkroid_core::DeviceKind::Phone) {
-                        if let Some(node) = self::node() {
-                            node.auth().register_paired_phone(d.id, d.info.name.clone());
-                        }
-                    }
+                if let linkroid_core::NodeEvent::DeviceAdded(d) = &event
+                    && matches!(d.info.kind, linkroid_core::DeviceKind::Phone)
+                    && let Some(node) = self::node()
+                {
+                    node.auth().register_paired_phone(d.id, d.info.name.clone());
                 }
-                if let linkroid_core::NodeEvent::DeviceRemoved(id) = &event {
-                    if let Some(node) = self::node() {
-                        node.auth().unenroll_phone(id);
-                    }
+                if let linkroid_core::NodeEvent::DeviceRemoved(id) = &event
+                    && let Some(node) = self::node()
+                {
+                    node.auth().unenroll_phone(id);
                 }
                 crate::notifications::apply(&event);
                 crate::media::on_event(&event);
